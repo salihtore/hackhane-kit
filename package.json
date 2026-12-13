@@ -1,0 +1,12 @@
+{
+  "name": "hackhane-kit",
+  "version": "0.1.0",
+  "description": "Hackhane başlangıç kiti: madenci aracı ve görev belgeleri",
+  "type": "module",
+  "bin": { "hackhane": "hackhane.mjs" },
+  "scripts": {
+    "hackhane": "node hackhane.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

@@ -1,0 +1,7 @@
+.hackhane.json
+veri/
+node_modules/
+.DS_Store
+veri-droplet/
+__pycache__/
+.claude/
