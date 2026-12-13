@@ -1,86 +1,108 @@
-# Hackhane Kazı Kiti
+# Hackhane #02 · Fırat: Kazı çözümü
 
-Hackhane, yapay zekâ araçlarını ne kadar iyi kullandığını gösterdiğin bireysel bir hack gecesidir. Bu gecenin oyunu **Kazı**: gece bir blok zinciri gibi işler, sen bir madencisin ve bu repo senin aracın.
+Bu repo, [Hackhane Kazı Kiti](https://github.com/Team1-Turkiye/hackhane-kit) üzerine 12–13 Aralık 2026 hack gecesi için kurduğum madenci ve Kırık Köprü çözücüsüdür. Gece boyunca bir bulut sunucusunda kendi başına çalıştı: her 15 dakikada blok çözüp gönderdi, her yeni Kırık Köprü vakasını indirip çözdü.
 
-Yapay zekâ kullanmak serbest değil, beklenen bir şeydir. Ölçülen şey, araçlarını ne kadar iyi kullandığındır: görevi doğru parçalara ayırmak, yapay zekânın yanlışını yakalamak, büyük veriyle başa çıkmak, hızlı olmak ve birden fazla aracı birlikte kullanmak.
+**Sonuç: 55 katılımcı içinde 22. sıra, 9367 puan.** Rozetler: Tuzak Avcısı, Usta Madenci, Kâşif, Şimşek (vaka #8'de 4. katmanı ilk çözen).
 
-## Gecenin kuralları
+Oyunun kuralları ve görev tanımları için kitin kendi belgesine bakın: [MADENLER.md](MADENLER.md).
 
-- Oyun bireyseldir. Herkes kendi adına kazar.
-- Her katılımcının verisi kendisine özel üretilir. Cevap paylaşmak işe yaramaz.
-- Gece 15 dakikalık bloklara bölünür. Her blok kapanışında perdede bir çekiliş yapılır.
-- Sunucuya ya da başka bir katılımcıya yönelik her türlü saldırı diskalifiye sebebidir.
-- Son 60 dakikada puan tablosu kararır. Sonuçlar finalde açıklanır.
+## Mimari
 
-## Hızlı başlangıç
+```
+bekci.mjs ── madenci.mjs ── bnb.mjs (ana iş parçacığı, hızlı aşama)
+   │              ├──────── bnb-isci.mjs (işçi iş parçacığı, uzun aşama)
+   │              ├──────── kesin.py + kesin2.py (HiGHS yedeği, ayrı süreçler)
+   │              └──────── saat.mjs (sunucu saati)
+   ├──────── kopru-otomatik.mjs ── kopru-coz.mjs (1–3. katman)
+   │                          └── aday.py (4. katman adayları)
+   └──────── (gözlem) gozlem.mjs, duyuru-izle.mjs
+```
 
-Gereksinim: Node.js 18 ya da üzeri. Başka bir paket kurmana gerek yok.
+- **bekci.mjs** madenciyi ve köprü sürecini başlatır, çökünce 2 sn içinde yeniden başlatır, kazı bitince kapatır. `veri/rol.txt` hangi işin bu makinede çalışacağını belirler (`ikisi`, `madenci`, `kopru`, `yok`). Aynı token iki makinede aynı işi yapmasın diye var.
+- Sunucuda (DigitalOcean, 2 vCPU, Frankfurt) cron ile her dakika bekçinin ayakta olduğu kontrol edildi.
+
+## Blok Madeni
+
+Görev: ~300 işlemlik mempool'dan gas limitine sığan, gönderen başına nonce öneki kuralına ve "aynı çakışma etiketinden en fazla bir işlem" kuralına uyan en yüksek ücretli kümeyi seçmek. Aynı ücreti önce gönderen öne geçtiği için iş hem kesin optimum hem de milisaniye yarışı.
+
+### Çözüm hattı
+
+1. Blok gelir gelmez mempool **işçi iş parçacığına** 3000 ms süreyle gönderilir, aynı anda ana iş parçacığı **25 ms** sınırla çözer (2 vCPU: biri ana, biri işçi).
+2. Hızlı çözüm hemen gönderilir. Optimal kanıtlandıysa işçinin sonucu yok sayılır.
+3. Kanıtlanmadıysa işçinin bulduğu daha iyi çözüm de gönderilir (blok başına 20 hak var, en iyisi sayılır).
+4. İşçi 150 ms içinde kanıtlayamazsa ve sınırdan 1 sn geçtiyse HiGHS (`kesin.py` scipy, `kesin2.py` highspy + başlangıç çözümü) yedek olarak yarışır.
+
+`bnb.mjs`: çakışmaları Lagrange çarpanlarıyla gevşeten, zincir önek zarfı + kesirli sırt çantası sınırıyla dal-sınır yapan kesin çözücü. 18 gerçek mempool üzerinde (2 vCPU sunucu, paralel akış) optimum hazır olma süresi 4–160 ms, en zor blokta 487 ms. Eski akış (sezgisel + HiGHS) 100–270 ms sürüyordu.
+
+Süre sınırı yeniden başlatmadan değiştirilebilir: `veri/bnb-ms.txt` > `BNB_MS` ortam değişkeni > 25.
+
+### Ağ tarafı
+
+- **Saat:** `/api/state` içindeki `now` alanı önbellekten ~1 sn eski gelebiliyor. `saat.mjs` sunucu saatini bunun yerine `Date` başlığının saniye geçişlerinden ölçer (50 ölçüm, ±~90 ms).
+- **Yoklama:** Sınırdan ~290 ms önce başlar; sınıra 300 ms'den fazla varken 50 ms, sonra 10 ms arayla; en fazla 4 eşzamanlı istek. Yeni blok gelince uçuştaki istekler iptal edilir. Sunucu 5xx/429 dönerse yoklama hemen durur.
+- **Gönderim:** Ayrı bir keep-alive havuzundaki 2 bağlantı yalnızca gönderime ayrılır ve sınırdan önce ısıtılır; yoklama trafiği gönderimi bekletmez.
+- **Sınır anında CPU:** Isınma, HiGHS ve köprü işleri sınırın ±1–2 sn'si dışına alındı. `sinir-cpu.py` her :00/:30 sınırında hangi sürecin CPU harcadığını ölçer.
+
+Son blokta (#27) ölçülen akış: mempool sınırdan +178 ms sonra alındı, çözüm 12 ms, gönderim sınırdan +192 ms'de çıktı, cevap 101 ms. Kalan gecikmenin çoğu ağ: sunucuya bağlantı 10 ms (Railway Amsterdam ucu) ama ilk bayt ~135 ms, yani uygulama sunucusu uzakta.
+
+## Kırık Köprü
+
+`kopru-otomatik.mjs` vaka sınırından 2 sn sonra dosyaları indirir (yarım indirmelere karşı 1,5 ve 4 sn'de yedek kopya ister), `kopru-coz.mjs` ile 1–3. katmanları çözüp gönderir, her gönderimin sunucu cevabını ham haliyle loglar.
+
+Gece 02:00'de kurallar değişti ("KARA PARA 2.0", vakalar 30 dakikaya indi). Değişiklik `/api/state` içindeki `announcement` alanında yayımlandı:
+
+| Katman | İlk kural | KARA PARA 2.0 (vaka #7–#9) |
+| --- | --- | --- |
+| 1 | Zamanında basılmayan transfer sayısı | Yanlış cüzdana giden basım sayısı: kilit kaydındaki `from`'dan farklı alıcıya yapılan basım + kilit karşılığı olmayan basım |
+| 2 | Mükerrer basımların toplamı | En çok fazladan alan 3 yardımcı cüzdanın toplamı |
+| 3 | Eksik basım toplamı | Değişmedi |
+| 4 | Fazladan basımın oranlı izlemede biriktiği cüzdan | Her vakada kanalda yeniden tanımlandı (aşağıda) |
+
+`kopru-coz.mjs` yeni kuralları uygular; eski kural sonuçlarını da `eski` alanında döndürür. Yeni kural reddedilirse 2. denemede eski kural otomatik gönderilir, 3. hak elle kullanılır.
+
+4. katman vakadan vakaya değiştiği için otomatik gönderilmez. `aday.py` vaka açılınca bütün olası yorumları (zincirin başı, en çok kirli alan, ara hub, borsaya en çok aktaran, en çok farklı kirli kaynaktan alan…) ilk 3 cüzdanla `adaylar.txt` dosyasına yazar; duyuru gelince doğru satır seçilip `kopru-ham.mjs` ile gönderilir. Sunucunun kabul ettiği yorumlar:
+
+| Vaka | Duyuru | Kabul edilen yorum |
+| --- | --- | --- |
+| #8 | BORSA KAPISI: kirli parayı en çok borsaya aktaran | Kirli/temiz ayırmadan borsaya (en çok gelen + en çok farklı gönderenli cüzdan) **toplam** en çok aktaran |
+| #9 | İKİNCİ HUB: 2. en büyük ara toplayıcı | Son durak (kirli parayı tutan) hariç, kirli parayı toplayıp ileri gönderen hub'ların 2. büyüğü |
+
+## Kurulum
 
 ```bash
-git clone https://github.com/Team1-Turkiye/hackhane-kit.git
-cd hackhane-kit
 node hackhane.mjs sunucu https://hackhane-server-production.up.railway.app
-node hackhane.mjs kayit <takma-adin> --cuzdan 0x...   # cüzdan isteğe bağlı, AVAX ödülü için
-node hackhane.mjs durum
+node hackhane.mjs kayit <takma-ad> --cuzdan 0x...     # token .hackhane.json'a yazılır, paylaşma
+HACKHANE_HOST=root@<ip> bash dagit.sh                 # sunucuya Node 20, scipy, highspy kurar ve dosyaları kopyalar
+ssh root@<ip> 'cd hackhane && tmux new -d -s hh node bekci.mjs'
 ```
 
-Kayıt olduğunda token `.hackhane.json` dosyasına yazılır. Bu dosyayı kimseyle paylaşma ve repoya ekleme.
+Yerelde çalıştırmak için `node bekci.mjs` yeterli (Windows'ta bilgisayarın uykuya geçmesini de engeller).
 
-## Yol haritası
+## Dosyalar
 
-Bu aşamalar seni ısınmadan ustalığa taşır. Sırayla ilerlemek zorunda değilsin, ama önerilen yol budur.
-
-1. **Kurulum.** Sunucuya bağlan, kayıt ol, `durum` komutunun çalıştığını gör.
-2. **Deneme bloğu.** `node hackhane.mjs deneme cek` ile puansız bir mempool indir. `ornekler/acgozlu-madenci.mjs deneme` ile ilk şablonunu gönder. Kurulumun hazır.
-3. **Kırık Köprü'ye gir.** `node hackhane.mjs kopru indir` ile kişisel dosyalarını indir. [MADENLER.md](MADENLER.md) içindeki görevi oku ve ilk katmanı çöz.
-4. **Kendi madencini yaz.** Örnek madenci bilerek zayıf yazıldı. Onu geçen bir madenci kur ve her blokta otomatik çalıştır.
-5. **Derine in.** Kırık Köprü'nün tuzak ve çekirdek katmanlarına geç. Bu katmanlarda yapay zekânın ilk cevabına güvenmek seni yanıltır.
-6. **Strateji.** Zamanını iki maden arasında nasıl paylaşacağına sen karar ver. Son iki saatin blokları iki kat değerlidir.
-
-## Puanlama
-
-| Kaynak | Puan |
+| Dosya | İş |
 | --- | --- |
-| Kırık Köprü 1. katman (Yüzey) | 100 |
-| Kırık Köprü 2. katman (Derinlik) | 200 |
-| Kırık Köprü 3. katman (Tuzak) | 300 |
-| Kırık Köprü 4. katman (Çekirdek) | 400 |
-| Kırık Köprü: bir katmanı ilk çözen üç kişi | +50, +30, +20 |
-| Blok Madeni, her blokta sıralamaya göre | 10 ile 100 arası (son iki saatte iki kat) |
-| Blok çekilişi kazananı | 100 (son iki saatte 200) |
+| `madenci.mjs` | Blok yoklama, çözüm hattı, gönderim, ayrıntılı aşama logu (`veri/madenci.log`, `veri/yoklama-N.json`) |
+| `bnb.mjs`, `bnb-isci.mjs` | Kesin dal-sınır çözücü ve işçi iş parçacığı |
+| `kesin.py`, `kesin2.py` | HiGHS MILP yedekleri (`--sunucu` modunda sürekli açık) |
+| `saat.mjs` | Sunucu saati senkronu |
+| `kopru-otomatik.mjs`, `kopru-coz.mjs` | Köprü vakalarını izleme, indirme, çözme, gönderme |
+| `kopru-coz.eski.mjs` | Köprü çözücünün 02:00 öncesi kurallarla çalışan hali |
+| `kopru_capraz.py` | Bağımsız çapraz kontrol (ilk kurallarla) |
+| `aday.py` | 4. katman aday motoru |
+| `kopru-ham.mjs` | Elle köprü gönderimi, ham cevap `veri/kopru-ham.log`'a |
+| `bekci.mjs`, `gozlem.mjs`, `duyuru-izle.mjs` | Süreç yönetimi, durum anlık görüntüleri, duyuru izleme |
+| `dagit.sh`, `dosya-kontrol.sh`, `sinir-cpu.py` | Sunucuya kurulum, vaka dosyası değişim kontrolü, sınır anı CPU ölçümü |
+| `hackhane.mjs`, `lib/hackhane.js`, `ornekler/` | Kitin orijinal komut satırı aracı, istemcisi ve örnek madencisi |
 
-Katman açılma sırası ve deneme hakları için bkz. [MADENLER.md](MADENLER.md).
+## Dersler
 
-**Çekiliş biletleri.** Her blok kapanışında bilet sahipleri arasında bir çekiliş yapılır. Bilet kazanmanın iki yolu vardır:
+- **Sunucunun duyuru alanını baştan izleyin.** `gozlem.mjs` duyuru değişikliğini logluyordu ama o logu kimse okumadı; vaka #7 bu yüzden 0 puanla geçti.
+- **Strateji varsayımlarını kurallara bağlamayın.** Bilet havuzu küçük diye 2–4. katmanları :30 bloğuna erteliyorduk; vakalar 30 dakikaya inince vaka #6'nın bu katmanları kaçtı.
+- **Sunucunun verdiği saate körü körüne güvenmeyin.** Önbellekten gelen saat yüzünden yoklamaya gece boyunca 0,3–1 sn geç başladık; blok puanlarındaki farkın büyük kısmı buradan.
+- **Ücret sırası zaman sırası değildir.** Gönderim cevabındaki "sıra 1/N" yalnızca ücrete göre; aynı optimumu gönderen herkes 1. görünür, puanı gönderim zamanı belirler.
+- **ssh içinde iç içe heredoc yazmayın.** Bir tırnak hatası komutun yarısını yerel makinede çalıştırdı; betikleri dosya olarak yazıp kopyalamak daha güvenli.
 
-- O bloğun Blok Madeni sıralamasında ilk %10'a girersen 5, ilk %30'a girersen 3, eşiği geçen bir şablon gönderirsen 1 bilet.
-- O blokta Kırık Köprü'nün bir katmanını çözersen katman numarası kadar bilet (3. katman 3 bilet).
+## Lisans
 
-Çekiliş, blok verisinden üretilen bir hash ile yapılır ve perdede gösterilir. Şans her blokta rol oynar; gece boyunca ise beceri belirleyici olur.
-
-## Komutlar
-
-| Komut | Ne yapar |
-| --- | --- |
-| `node hackhane.mjs sunucu <adres>` | Etkinlik sunucusunu ayarlar |
-| `node hackhane.mjs kayit <takma-ad> [--cuzdan 0x...]` | Kayıt olur |
-| `node hackhane.mjs durum` | Puanını, sıranı ve blok saatini gösterir |
-| `node hackhane.mjs kopru indir` | Kırık Köprü dosyalarını `veri/kopru/` altına indirir |
-| `node hackhane.mjs kopru gonder <katman> <cevap>` | Bir katmanın cevabını gönderir |
-| `node hackhane.mjs blok cek` | Şu anki bloğun mempool'unu `veri/blok/` altına kaydeder |
-| `node hackhane.mjs blok gonder <dosya.json>` | Blok şablonunu gönderir |
-| `node hackhane.mjs deneme cek` / `deneme gonder <dosya.json>` | Puansız deneme |
-
-Kendi kodundan doğrudan çağırmak için `lib/hackhane.js` istemcisini kullanabilirsin:
-
-```js
-import { hackhane } from './lib/hackhane.js';
-const mp = await hackhane.mempool();
-const sonuc = await hackhane.submitBlock(mp.height, ['b12_a1b2c3', '...']);
-```
-
-## Gece sonunda
-
-Herkes sıralamasını, rozetlerini ve katılım sertifikasını alır. Sıralamada ilk beşe girenler perdede madencilerini nasıl kurduklarını kısaca gösterir.
-
-Rozetler: **Tuzak Avcısı** (3. katman), **Usta Madenci** (4. katman), **Şimşek** (bir katmanı ilk çözen), **Blok Kazıcı** (bir çekiliş kazanan), **Rekortmen** (bir blokta en yüksek ücreti toplayan).
+Kitin lisansı: [LICENSE](LICENSE).
